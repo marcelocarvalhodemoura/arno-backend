@@ -10,7 +10,8 @@ import type {
   Transaction,
 } from '../shared/types';
 import { roundMoney } from '../shared/types';
-import { dueDateForMonth, dueDayOf, MENSALIDADE_MONTHS, todayISO } from '../mensalidades/mensalidades';
+import { type ChargeCalendar, isChargeMonth, isDefaultChargeMonth } from '../mensalidades/charge-months';
+import { dueDateForMonth, dueDayOf, todayISO } from '../mensalidades/mensalidades';
 import { effectiveClubFeeIncluded, expectedMensalidadeAmount, scheduleOf } from '../mensalidades/fee-table';
 import { splitTransaction } from '../ledger/split';
 
@@ -42,16 +43,20 @@ export function yearMonthKey(year: number, month: number) {
   return `${year}-${String(month).padStart(2, '0')}`;
 }
 
-/** Meses do plano em ordem (só Mar–Nov; avança o ano se precisar). */
-export function planYearMonths(startYearMonth: string, totalCount: number): string[] {
+/** Meses do plano em ordem (só os cobrados, por padrão mar–nov; avança o ano se precisar). */
+export function planYearMonths(
+  startYearMonth: string,
+  totalCount: number,
+  isCharged: (yearMonth: string) => boolean = isDefaultChargeMonth,
+): string[] {
   const { year: startY, month: startM } = parseYearMonth(startYearMonth);
   const out: string[] = [];
   let year = startY;
   let month = startM;
   let guard = 0;
-  while (out.length < totalCount && guard < 48) {
+  while (out.length < totalCount && guard < 120) {
     guard += 1;
-    if (MENSALIDADE_MONTHS.includes(month)) {
+    if (isCharged(yearMonthKey(year, month))) {
       out.push(yearMonthKey(year, month));
     }
     month += 1;
@@ -64,9 +69,20 @@ export function planYearMonths(startYearMonth: string, totalCount: number): stri
   return out;
 }
 
-export function installmentForYearMonth(plan: MemberArrears, yearMonth: string): number {
+/**
+ * Meses das parcelas de um acordo. O embutido segue os meses habilitados, porque a parcela vai dentro da
+ * mensalidade; mês com parcela já paga continua contando, mesmo se for desabilitado depois. O lançamento à parte
+ * não depende da mensalidade e mantém o calendário padrão.
+ */
+function planMonthsOf(db: ChargeCalendar, plan: MemberArrears): string[] {
+  if (plan.chargeMode !== 'embed') return planYearMonths(plan.startYearMonth, plan.totalCount);
+  const paid = new Set((plan.payments ?? []).map((item) => item.yearMonth));
+  return planYearMonths(plan.startYearMonth, plan.totalCount, (ym) => paid.has(ym) || isChargeMonth(db, ym));
+}
+
+export function installmentForYearMonth(plan: MemberArrears, yearMonth: string, db: ChargeCalendar = {}): number {
   if (plan.status !== 'active' || plan.balance <= 0 || plan.remainingCount <= 0) return 0;
-  const months = planYearMonths(plan.startYearMonth, plan.totalCount);
+  const months = planMonthsOf(db, plan);
   const paidSlots = plan.totalCount - plan.remainingCount;
   const idx = months.indexOf(yearMonth.slice(0, 7));
   if (idx < 0 || idx < paidSlots) return 0;
@@ -228,7 +244,7 @@ export function registerArrearsInstallmentPaid(
 ): MemberArrears | null {
   const plan = (db.memberArrears ?? []).find((item) => item.id === planId);
   if (!plan || plan.status !== 'active') return null;
-  const due = installmentForYearMonth(plan, yearMonth);
+  const due = installmentForYearMonth(plan, yearMonth, db);
   if (!(due > 0)) return plan;
   const wasEmbed = plan.chargeMode === 'embed';
   if (wasEmbed) stripEmbedFromPendingMensalidades(db, plan, userId);
@@ -328,7 +344,7 @@ function syncSeparatePendingAfterPayment(db: DatabaseShape, plan: MemberArrears,
   }
   for (const tx of db.transactions) {
     if (tx.arrearsId !== plan.id || tx.paymentStatus === 'paid' || !tx.arrearsYearMonth) continue;
-    const due = installmentForYearMonth(plan, tx.arrearsYearMonth);
+    const due = installmentForYearMonth(plan, tx.arrearsYearMonth, db);
     if (!(due > 0)) {
       db.transactions = db.transactions.filter((item) => item.id !== tx.id);
       continue;
@@ -442,7 +458,7 @@ export function generateArrearsMonth(
     throw new Error('Geração de lançamento só no modo “lançamento à parte”');
   }
   const ym = yearMonth.slice(0, 7);
-  const amount = installmentForYearMonth(plan, ym);
+  const amount = installmentForYearMonth(plan, ym, db);
   if (!(amount > 0)) throw new Error('Não há parcela a gerar para esta competência');
   const existing = db.transactions.find(
     (tx) => tx.arrearsId === plan.id && tx.arrearsYearMonth === ym && tx.paymentStatus !== 'paid',
@@ -493,9 +509,9 @@ export function generateArrearsDue(
   }
   const limit = monthLimit.slice(0, 7);
   const created: Transaction[] = [];
-  for (const ym of planYearMonths(plan.startYearMonth, plan.totalCount)) {
+  for (const ym of planMonthsOf(db, plan)) {
     if (ym > limit) break;
-    if (!(installmentForYearMonth(plan, ym) > 0)) continue;
+    if (!(installmentForYearMonth(plan, ym, db) > 0)) continue;
     const exists = db.transactions.some((tx) => tx.arrearsId === plan.id && tx.arrearsYearMonth === ym);
     if (exists) continue;
     created.push(generateArrearsMonth(db, planId, ym, userId));
@@ -513,14 +529,14 @@ export function embedMetaForCell(
   if (status === 'none' || status === 'paid') return { extra: 0 };
   const plan = activeEmbedPlan(db, memberId);
   if (!plan) return { extra: 0 };
-  const extra = installmentForYearMonth(plan, yearMonthKey(year, month));
+  const extra = installmentForYearMonth(plan, yearMonthKey(year, month), db);
   if (!(extra > 0)) return { extra: 0 };
   return { arrearsInstallment: extra, arrearsPlanId: plan.id, extra };
 }
 
 function applyEmbedToPendingMensalidades(db: DatabaseShape, plan: MemberArrears, userId: string) {
-  for (const ym of planYearMonths(plan.startYearMonth, plan.totalCount)) {
-    if (!(installmentForYearMonth(plan, ym) > 0)) continue;
+  for (const ym of planMonthsOf(db, plan)) {
+    if (!(installmentForYearMonth(plan, ym, db) > 0)) continue;
     const { year, month } = parseYearMonth(ym);
     const tx = findPendingMensalidadeTx(db, plan.memberId, year, month);
     if (!tx) continue;
@@ -528,7 +544,7 @@ function applyEmbedToPendingMensalidades(db: DatabaseShape, plan: MemberArrears,
     if (tx.splitGroupId) {
       const peers = db.transactions.filter((item) => item.splitGroupId === tx.splitGroupId);
       const arrearsPart = peers.find((item) => item.arrearsId === plan.id && item.arrearsYearMonth === ym);
-      const due = installmentForYearMonth(plan, ym);
+      const due = installmentForYearMonth(plan, ym, db);
       if (arrearsPart && Math.abs(arrearsPart.amount - due) < 0.02) continue;
     }
     syncMensalidadeArrearsEmbed(db, tx.id, userId, todayISO(), { recalculateBase: false });
@@ -540,8 +556,8 @@ export function repairActiveEmbedSplits(db: DatabaseShape, userId: string): numb
   let fixed = 0;
   for (const plan of db.memberArrears ?? []) {
     if (plan.status !== 'active' || plan.chargeMode !== 'embed') continue;
-    for (const ym of planYearMonths(plan.startYearMonth, plan.totalCount)) {
-      if (!(installmentForYearMonth(plan, ym) > 0)) continue;
+    for (const ym of planMonthsOf(db, plan)) {
+      if (!(installmentForYearMonth(plan, ym, db) > 0)) continue;
       const { year, month } = parseYearMonth(ym);
       const tx = findPendingMensalidadeTx(db, plan.memberId, year, month);
       if (!tx) continue;
@@ -555,7 +571,7 @@ export function repairActiveEmbedSplits(db: DatabaseShape, userId: string): numb
 }
 
 function stripEmbedFromPendingMensalidades(db: DatabaseShape, plan: MemberArrears, userId: string) {
-  for (const ym of planYearMonths(plan.startYearMonth, plan.totalCount)) {
+  for (const ym of planMonthsOf(db, plan)) {
     const { year, month } = parseYearMonth(ym);
     const tx = findPendingMensalidadeTx(db, plan.memberId, year, month);
     if (!tx) continue;
@@ -591,7 +607,7 @@ export function removeArrearsEmbedSplit(
   const recalculateBase = opts?.recalculateBase === true;
   const ym = yearMonthKey(Number(mensalidadeTx.date.slice(0, 4)), Number(mensalidadeTx.date.slice(5, 7)));
   const plan = (db.memberArrears ?? []).find((item) => item.id === planId);
-  const knownExtra = plan ? installmentForYearMonth(plan, ym) : 0;
+  const knownExtra = plan ? installmentForYearMonth(plan, ym, db) : 0;
   let preservedBase: number | undefined;
   if (!recalculateBase) {
     if (mensalidadeTx.splitGroupId) {

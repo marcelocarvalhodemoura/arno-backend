@@ -624,11 +624,18 @@ describe('API integration', () => {
     expect(launched).toHaveLength(7);
     expect(launched.every((item: { paymentStatus: string }) => item.paymentStatus === 'pending')).toBe(true);
 
-    const inactivated = await request(server)
+    const withoutKind = await request(server)
       .patch(`/api/members/${created.body.id}/status`)
       .set(auth)
       .send({ status: 'inactive', reason: 'Saiu do grupo' });
+    expect(withoutKind.status).toBe(400);
+
+    const inactivated = await request(server)
+      .patch(`/api/members/${created.body.id}/status`)
+      .set(auth)
+      .send({ status: 'inactive', reason: 'Saiu do grupo', kind: 'formal' });
     expect(inactivated.status).toBe(200);
+    expect(inactivated.body.status).toBe('inactive');
 
     const afterLeave = await request(server).get('/api/mensalidades?year=2026').set(auth);
     const left = afterLeave.body.rows.find((item: { memberId: string }) => item.memberId === created.body.id);
@@ -648,6 +655,83 @@ describe('API integration', () => {
         item.memberId === created.body.id && item.movementType?.name === 'Mensalidade',
     );
     expect(stillOpen.some((item: { date: string }) => item.date.slice(0, 7) > now.slice(0, 7))).toBe(false);
+
+    // Saída registrada com atraso: corrigir a data efetiva para julho tira as pendentes de agosto em diante.
+    const history = await request(server).get(`/api/members/${created.body.id}/status-history`).set(auth);
+    expect(history.status).toBe(200);
+    expect(history.body[0]).toMatchObject({ toStatus: 'inactive', kind: 'formal', effectiveDate: now });
+    const corrected = await request(server)
+      .patch(`/api/members/${created.body.id}/status-history/${history.body[0].id}`)
+      .set(auth)
+      .send({ effectiveDate: '2026-07-10', reason: 'Chefe de seção confirmou que parou em julho' });
+    expect(corrected.status).toBe(200);
+    const afterFix = await request(server).get('/api/transactions?from=2026-05-01&to=2026-12-31').set(auth);
+    const charged = afterFix.body
+      .filter(
+        (item: { memberId?: string; movementType?: { name: string } }) =>
+          item.memberId === created.body.id && item.movementType?.name === 'Mensalidade',
+      )
+      .map((item: { date: string }) => item.date.slice(0, 7))
+      .sort();
+    expect(charged).toEqual(['2026-05', '2026-06', '2026-07']);
+    const fixedHistory = await request(server).get(`/api/members/${created.body.id}/status-history`).set(auth);
+    expect(fixedHistory.body[0].effectiveDate).toBe('2026-07-10');
+    expect(fixedHistory.body[0].corrections).toHaveLength(1);
+  });
+
+  it('lists possible departures, records the WhatsApp question and tracks the deadline', async () => {
+    const auth = await tesoureiroAuth();
+    const stamp = Date.now();
+    const created = await request(server)
+      .post('/api/members')
+      .set(auth)
+      .send({
+        name: `Jovem Sumido ${stamp}`,
+        email: `sumido.${stamp}@arnofriedrich.org.br`,
+        phone: '(51) 99999-5555',
+        branch: 'escoteiro',
+        role: 'jovem',
+        monthlyFee: 60,
+        joinedAt: '2026-03-01',
+        clubeLtc: false,
+        guardians: [
+          {
+            name: 'Responsável Sumido',
+            email: `resp.sumido.${stamp}@arnofriedrich.org.br`,
+            relationship: 'Pai',
+            phone: '(51) 99999-5556',
+          },
+        ],
+      });
+    expect(created.status).toBe(201);
+    await request(server).get('/api/mensalidades?year=2026').set(auth);
+
+    const invalid = await request(server).get('/api/member-departures?months=0').set(auth);
+    expect(invalid.status).toBe(400);
+
+    const listed = await request(server).get('/api/member-departures?months=3').set(auth);
+    expect(listed.status).toBe(200);
+    const row = listed.body.rows.find((item: { memberId: string }) => item.memberId === created.body.id);
+    expect(row).toBeDefined();
+    expect(row.since).toBe('2026-03');
+    expect(row.lastCheck).toBeNull();
+    expect(row.contacts.length).toBeGreaterThan(0);
+    expect(row.contacts[0].text).toContain('continua participando');
+
+    const sent = await request(server)
+      .post(`/api/member-departures/${created.body.id}/whatsapp`)
+      .set(auth)
+      .send({ phone: row.contacts[0].phone, text: row.contacts[0].text });
+    expect(sent.status).toBe(201);
+
+    const emailed = await request(server).post(`/api/member-departures/${created.body.id}/email`).set(auth);
+    expect(emailed.status).toBe(201);
+    expect(emailed.body.summary.queued).toBeGreaterThan(0);
+
+    const after = await request(server).get('/api/member-departures?months=3').set(auth);
+    const checked = after.body.rows.find((item: { memberId: string }) => item.memberId === created.body.id);
+    expect(checked.lastCheck).not.toBeNull();
+    expect(checked.lastCheck.expired).toBe(false);
   });
 
   it('registers a barter, keeps it waiting for the board and settles whole months on approval', async () => {
@@ -1297,5 +1381,39 @@ describe('API integration', () => {
     const removed = await request(server).delete(`/api/fee-schedule/${saved.id}`).set(admin);
     expect(removed.status).toBe(200);
     expect(removed.body.some((period: { id: string }) => period.id === saved.id)).toBe(false);
+  });
+
+  it('turns a mensalidade month on and off, keeps it after a restart and only lets the admin change it', async () => {
+    const tesoureiro = await tesoureiroAuth();
+    const admin = { Authorization: `Bearer ${await login(TEST_ADMIN_USER, TEST_PASSWORD)}` };
+    const enabledMonths = async () => {
+      const listed = await request(server).get('/api/charge-months?year=2040').set(tesoureiro);
+      expect(listed.status).toBe(200);
+      return listed.body.months
+        .filter((item: { enabled: boolean }) => item.enabled)
+        .map((item: { month: number }) => item.month);
+    };
+    expect(await enabledMonths()).toEqual([3, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+    const body = { yearMonth: '2040-12', enabled: true, reason: 'Teste' };
+    expect((await request(server).put('/api/charge-months').set(tesoureiro).send(body)).status).toBe(403);
+
+    const preview = await request(server).get('/api/charge-months/preview?yearMonth=2040-12&enabled=true').set(admin);
+    expect(preview.status).toBe(200);
+    expect(await enabledMonths()).not.toContain(12);
+
+    const changed = await request(server).put('/api/charge-months').set(admin).send(body);
+    expect(changed.status).toBe(200);
+    expect(changed.body).toEqual(preview.body);
+    invalidateCache();
+    expect(await enabledMonths()).toContain(12);
+
+    expect((await request(server).put('/api/charge-months').set(admin).send(body)).status).toBe(400);
+    const off = await request(server)
+      .put('/api/charge-months')
+      .set(admin)
+      .send({ yearMonth: '2040-12', enabled: false });
+    expect(off.status).toBe(200);
+    expect(await enabledMonths()).not.toContain(12);
   });
 });

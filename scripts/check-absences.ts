@@ -11,8 +11,9 @@
  * 4. Ativos com N ou mais mensalidades seguidas em aberto até hoje — possíveis desligamentos não registrados,
  *    incluindo cliques no botão antigo de desativar, que não tinha efeito.
  */
+import { chargeMonthsOf } from '../src/mensalidades/charge-months';
 import { paysMensalidade } from '../src/mensalidades/fee-table';
-import { absentMonthsIndex, isMensalidadeTx, MENSALIDADE_MONTHS, todayISO } from '../src/mensalidades/mensalidades';
+import { absentMonthsIndex, isMensalidadeTx, statusEffectiveDate, todayISO } from '../src/mensalidades/mensalidades';
 import { disconnectDb } from '../src/shared/db';
 import { loadDb } from '../src/shared/persistence/finance-store';
 import type { Transaction } from '../src/shared/types';
@@ -56,8 +57,8 @@ async function main() {
   for (const memberId of reactivated) {
     const entries = history
       .filter((h) => h.memberId === memberId)
-      .sort((a, b) => a.at.localeCompare(b.at))
-      .map((h) => `${h.toStatus === 'inactive' ? 'saiu' : 'voltou'} ${todayISO(new Date(h.at))} ("${h.reason}")`);
+      .sort((a, b) => statusEffectiveDate(a).localeCompare(statusEffectiveDate(b)))
+      .map((h) => `${h.toStatus === 'inactive' ? 'saiu' : 'voltou'} ${statusEffectiveDate(h)} ("${h.reason}")`);
     console.log(`  - ${byId.get(memberId)?.name ?? memberId}: ${entries.join(' → ')}`);
   }
 
@@ -71,9 +72,9 @@ async function main() {
 
   // 4. Ativos com N+ meses seguidos em aberto.
   const year = Number(today.slice(0, 4));
-  const dueMonths = MENSALIDADE_MONTHS.map((m) => `${year}-${String(m).padStart(2, '0')}`).filter(
-    (ym) => `${ym}-01` <= today,
-  );
+  const dueMonths = chargeMonthsOf(db, year)
+    .map((m) => `${year}-${String(m).padStart(2, '0')}`)
+    .filter((ym) => `${ym}-01` <= today);
   const suspects: Array<{
     name: string;
     branch: string;

@@ -1,6 +1,7 @@
 import { fold } from '../shared/csv';
 import { createdAudit, updatedAudit } from '../shared/audit';
 import { amountsNear, matchesMensalidadeAmount, scheduleOf } from '../mensalidades/fee-table';
+import { materializeOffSeasonCharge, planOffSeasonPayment } from '../mensalidades/off-season';
 import { id } from '../shared/id';
 import { isMensalidadeName, isUnidentifiedName } from './statement';
 import type { DatabaseShape, ImportSource, RecordOrigin, Transaction } from '../shared/types';
@@ -185,6 +186,16 @@ function scoreReusable(tx: Transaction, row: IngestRow): number {
   return score;
 }
 
+/**
+ * Mensalidade em aberto que nunca recebeu dinheiro: é uma cobrança a quitar, não um Pix já importado.
+ * No dia do vencimento ela tem a mesma data, valor e nome do Pix que a paga.
+ */
+function isUnpaidMensalidade(db: DatabaseShape, tx: Transaction): boolean {
+  return (
+    tx.paymentStatus === 'pending' && !tx.externalId && !tx.sourceDate && isMensalidadeMovement(db, tx.movementTypeId)
+  );
+}
+
 /** O lançamento é o mesmo dinheiro que esta linha do extrato? (por qualquer uma das suas matchViews) */
 export function matchesBankRow(
   db: DatabaseShape,
@@ -193,6 +204,7 @@ export function matchesBankRow(
 ): boolean {
   const amount = roundMoney(row.amount);
   if (tx.type !== row.type) return false;
+  if (isUnpaidMensalidade(db, tx)) return false;
   if (tx.externalId && row.externalId && tx.externalId !== row.externalId) return false;
   if (row.memberId && tx.memberId && row.memberId !== tx.memberId && !tx.splitGroupId) return false;
   return matchViews(tx, db).some((view) => {
@@ -279,6 +291,7 @@ export function ingestTransactions(
 
   for (const tx of db.transactions) {
     if (tx.externalId) seenExt.add(`ext:${tx.externalId}`);
+    if (isUnpaidMensalidade(db, tx)) continue;
     const softKeys = new Set<string>();
     for (const view of matchViews(tx, db)) {
       const key = contentFingerprint({ ...view, type: tx.type, memberId: tx.memberId });
@@ -289,8 +302,9 @@ export function ingestTransactions(
     for (const soft of softKeys) softExisting.set(soft, (softExisting.get(soft) ?? 0) + 1);
   }
 
-  for (const row of rows) {
-    const movement = db.movementTypes.find((item) => item.id === row.movementTypeId);
+  for (const input of rows) {
+    let row = input;
+    let movement = db.movementTypes.find((item) => item.id === row.movementTypeId);
     if (!movement || !movement.active) throw new Error('Tipo de movimentação inválido');
     if (movement.direction !== 'both' && movement.direction !== row.type) {
       throw new Error(`O tipo ${movement.name} não aceita essa direção`);
@@ -353,6 +367,22 @@ export function ingestTransactions(
       continue;
     }
 
+    // Mês sem cobrança (dez/jan/fev): atrasado primeiro, depois o próximo mês cobrado; valor diferente vai à conferência.
+    const offSeason =
+      row.type === 'income' && row.memberId && isMensalidadeName(movement.name)
+        ? planOffSeasonPayment(db, { memberId: row.memberId, paidDate: row.date, amount })
+        : null;
+    if (offSeason?.kind === 'review') {
+      ensureIdentifyType(db, userId, origin);
+      movement = db.movementTypes.find((item) => item.active && isUnidentifiedName(item.name))!;
+      row = {
+        ...row,
+        movementTypeId: movement.id,
+        nature: 'variable',
+        notes: [row.notes, `Conferir: ${offSeason.reason}`].filter(Boolean).join('\n'),
+      };
+    }
+
     if (row.type === 'income' && row.memberId && isMensalidadeName(movement.name)) {
       const month = row.date.slice(0, 7);
       const member = db.members.find((item) => item.id === row.memberId);
@@ -368,23 +398,27 @@ export function ingestTransactions(
           )
           .map((tx) => tx.date.slice(0, 7)),
       );
-      const pending = db.transactions
-        .filter(
-          (tx) =>
-            tx.paymentStatus === 'pending' &&
-            tx.type === 'income' &&
-            tx.memberId === row.memberId &&
-            !paidMonths.has(tx.date.slice(0, 7)) &&
-            isMensalidadeMovement(db, tx.movementTypeId) &&
-            (amountsNear(tx.amount, amount) ||
-              (member ? matchesMensalidadeAmount(member, amount, scheduleOf(db)) : false)),
-        )
-        .sort((a, b) => {
-          const aSame = a.date.startsWith(month) ? 0 : 1;
-          const bSame = b.date.startsWith(month) ? 0 : 1;
-          if (aSame !== bSame) return aSame - bSame;
-          return a.date.localeCompare(b.date);
-        })[0];
+      const offSeasonId =
+        offSeason?.kind === 'settle' && materializeOffSeasonCharge(db, row.memberId, offSeason, userId);
+      const pending = offSeasonId
+        ? db.transactions.find((tx) => tx.id === offSeasonId)
+        : db.transactions
+            .filter(
+              (tx) =>
+                tx.paymentStatus === 'pending' &&
+                tx.type === 'income' &&
+                tx.memberId === row.memberId &&
+                !paidMonths.has(tx.date.slice(0, 7)) &&
+                isMensalidadeMovement(db, tx.movementTypeId) &&
+                (amountsNear(tx.amount, amount) ||
+                  (member ? matchesMensalidadeAmount(member, amount, scheduleOf(db)) : false)),
+            )
+            .sort((a, b) => {
+              const aSame = a.date.startsWith(month) ? 0 : 1;
+              const bSame = b.date.startsWith(month) ? 0 : 1;
+              if (aSame !== bSame) return aSame - bSame;
+              return a.date.localeCompare(b.date);
+            })[0];
       if (pending) {
         pending.paymentStatus = 'paid';
         pending.paidAt = row.date;
