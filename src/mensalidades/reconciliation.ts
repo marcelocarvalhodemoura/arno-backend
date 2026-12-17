@@ -4,6 +4,7 @@ import { roundMoney } from '../shared/types';
 import { catalogFromDb } from '../statement/interpret-upload';
 import { isMensalidadeName, isUnidentifiedName, matchMember } from '../statement/statement';
 import { registerArrearsInstallmentPaid, yearMonthKey } from '../arrears/arrears';
+import { materializeOffSeasonCharge, planOffSeasonPayment } from './off-season';
 import { ensureMensalidadeType, listOpenMensalidades, todayISO } from './mensalidades';
 
 const MONTHS = [
@@ -63,6 +64,30 @@ export function reconciliationSuggestions(
       };
       const match = matchMember(credit.description, activeMembers);
       if (!match) return { ...base, suggestion: null, reason: 'Pagador não reconhecido no cadastro' };
+      const offSeason = planOffSeasonPayment(
+        db,
+        { memberId: match.member.id, paidDate: base.date, amount: credit.amount },
+        { allowEmbed: true, today },
+      );
+      if (offSeason) {
+        if (offSeason.kind === 'review' || dismissed.has(reconciliationKey(credit.id, offSeason.pendingId))) {
+          const why = offSeason.kind === 'review' ? offSeason.reason : 'a sugestão foi descartada';
+          return { ...base, suggestion: null, reason: `Pagador parece ${match.member.name}. ${why}` };
+        }
+        return {
+          ...base,
+          suggestion: {
+            pendingId: offSeason.pendingId,
+            memberId: match.member.id,
+            memberName: match.member.name,
+            yearMonth: offSeason.yearMonth,
+            label: `Mensalidade de ${MONTHS[offSeason.month]}/${offSeason.year} de ${match.member.name}`,
+          },
+          reason: `${reasonFor(match.score, match.guardian)}; pago em mês sem cobrança, valor igual à tabela ${
+            offSeason.timing === 'on_time' ? 'no prazo' : 'com atraso'
+          }`,
+        };
+      }
       const open = listOpenMensalidades(db, match.member.id, today);
       const amount = roundMoney(credit.amount);
       const pending = open.find(
@@ -92,11 +117,24 @@ export function reconciliationSuggestions(
     });
 }
 
+/** Sugestão de adiantamento: a cobrança ainda não existe. Refaz a conta e só então a cria. */
+function chargeIdFor(db: DatabaseShape, credit: Transaction, pendingId: string, userId: string) {
+  if (!pendingId.startsWith('adiantamento:')) return pendingId;
+  const memberId = pendingId.split(':')[1];
+  const paidDate = credit.paidAt ?? credit.date;
+  const plan = planOffSeasonPayment(db, { memberId, paidDate, amount: credit.amount }, { allowEmbed: true });
+  if (plan?.kind !== 'settle' || plan.pendingId !== pendingId) {
+    throw new Error('A situação do associado mudou. Atualize a página e confira de novo');
+  }
+  return materializeOffSeasonCharge(db, memberId, plan, userId);
+}
+
 /** Confirma a sugestão: o crédito pago vira a mensalidade daquele mês e a cobrança pendente sai. */
 export function confirmReconciliation(db: DatabaseShape, creditId: string, pendingId: string, userId: string) {
   const credit = db.transactions.find((tx) => tx.id === creditId);
   if (!credit || !needsReview(db, credit)) throw new Error('Crédito não encontrado ou já identificado');
-  const pending = db.transactions.find((tx) => tx.id === pendingId);
+  const chargeId = chargeIdFor(db, credit, pendingId, userId);
+  const pending = db.transactions.find((tx) => tx.id === chargeId);
   const pendingType = db.movementTypes.find((item) => item.id === pending?.movementTypeId);
   if (
     !pending ||

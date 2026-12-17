@@ -77,7 +77,7 @@ function asTimestamp(value: string | null | undefined): Date | null {
 
 async function writeFinance(client: Db, db: DatabaseShape): Promise<void> {
   await client.$executeRawUnsafe(
-    'TRUNCATE transactions, member_arrears, member_status_history, member_siblings, member_guardians, member_accounts, project_items, projects, members, movement_types, fees, settings, transaction_trash, month_closings, fee_schedule_periods, mensalidade_allocations RESTART IDENTITY',
+    'TRUNCATE transactions, member_arrears, member_status_history, member_siblings, member_guardians, member_accounts, project_items, projects, members, movement_types, fees, settings, transaction_trash, month_closings, fee_schedule_periods, mensalidade_months, mensalidade_allocations RESTART IDENTITY',
   );
 
   if (db.movementTypes.length) {
@@ -351,6 +351,20 @@ async function writeFinance(client: Db, db: DatabaseShape): Promise<void> {
     });
   }
 
+  if (db.chargeMonths?.length) {
+    await client.mensalidadeMonth.createMany({
+      data: db.chargeMonths.map((item) => ({
+        yearMonth: item.yearMonth,
+        enabled: item.enabled,
+        reason: item.reason,
+        createdAt: new Date(item.createdAt),
+        createdById: item.createdBy ?? null,
+        updatedAt: asTimestamp(item.updatedAt),
+        updatedById: item.updatedBy ?? null,
+      })),
+    });
+  }
+
   if (db.allocations?.length) {
     await client.mensalidadeAllocation.createMany({
       data: db.allocations.map((item) => ({
@@ -573,6 +587,7 @@ function emptyFinance(): DatabaseShape {
     trash: [],
     monthClosings: [],
     feeSchedule: [],
+    chargeMonths: [],
     settings: {
       openingBalance: 0,
       groupName: 'Grupo Escoteiro Arno Friedrich',
@@ -599,6 +614,7 @@ async function readFinance(sql: Db): Promise<DatabaseShape> {
     feePeriods,
     statusHistory,
     allocations,
+    chargeMonths,
   ] = await Promise.all([
     sql.member.findMany({ orderBy: { name: 'asc' } }),
     sql.memberGuardian.findMany({ orderBy: { name: 'asc' } }),
@@ -616,6 +632,7 @@ async function readFinance(sql: Db): Promise<DatabaseShape> {
     sql.feeSchedulePeriod.findMany({ orderBy: { startMonth: 'asc' } }),
     sql.memberStatusHistory.findMany({ orderBy: { at: 'desc' } }),
     sql.mensalidadeAllocation.findMany(),
+    sql.mensalidadeMonth.findMany({ orderBy: { yearMonth: 'asc' } }),
   ]);
 
   const itemsByProject = new Map<string, FinancialProject['items']>();
@@ -686,6 +703,15 @@ async function readFinance(sql: Db): Promise<DatabaseShape> {
     })),
     // Sem períodos gravados: a tabela padrão passa a ser gravada na próxima alteração.
     feeSchedule: feePeriods.length ? feePeriods.map(mapFeePeriod) : structuredClone(DEFAULT_FEE_SCHEDULE),
+    chargeMonths: chargeMonths.map((row) => ({
+      yearMonth: row.yearMonth,
+      enabled: row.enabled,
+      reason: row.reason,
+      createdAt: row.createdAt.toISOString(),
+      createdBy: row.createdById ?? undefined,
+      updatedAt: row.updatedAt?.toISOString(),
+      updatedBy: row.updatedById ?? undefined,
+    })),
     allocations: allocations.map(mapAllocation),
     settings: settings
       ? {

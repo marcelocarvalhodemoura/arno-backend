@@ -82,7 +82,8 @@ export class MensalidadesController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Gerar as cobranças do ano',
-    description: 'Cria as mensalidades pendentes (março a novembro) dos associados ativos. Ver a grade não gera nada.',
+    description:
+      'Cria as mensalidades pendentes dos meses habilitados (por padrão, março a novembro) dos associados ativos. Ver a grade não gera nada.',
   })
   @ApiBody({ schema: { type: 'object', required: ['year'], properties: { year: { type: 'number', example: 2027 } } } })
   generate(@Body() body: unknown, @CurrentUser() auth: AuthPayload) {

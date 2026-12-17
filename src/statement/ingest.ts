@@ -1,6 +1,7 @@
 import { fold } from '../shared/csv';
 import { createdAudit, updatedAudit } from '../shared/audit';
 import { amountsNear, matchesMensalidadeAmount, scheduleOf } from '../mensalidades/fee-table';
+import { materializeOffSeasonCharge, planOffSeasonPayment } from '../mensalidades/off-season';
 import { id } from '../shared/id';
 import { isMensalidadeName, isUnidentifiedName } from './statement';
 import type { DatabaseShape, ImportSource, RecordOrigin, Transaction } from '../shared/types';
@@ -289,8 +290,9 @@ export function ingestTransactions(
     for (const soft of softKeys) softExisting.set(soft, (softExisting.get(soft) ?? 0) + 1);
   }
 
-  for (const row of rows) {
-    const movement = db.movementTypes.find((item) => item.id === row.movementTypeId);
+  for (const input of rows) {
+    let row = input;
+    let movement = db.movementTypes.find((item) => item.id === row.movementTypeId);
     if (!movement || !movement.active) throw new Error('Tipo de movimentação inválido');
     if (movement.direction !== 'both' && movement.direction !== row.type) {
       throw new Error(`O tipo ${movement.name} não aceita essa direção`);
@@ -353,6 +355,22 @@ export function ingestTransactions(
       continue;
     }
 
+    // Mês sem cobrança (dez/jan/fev): atrasado primeiro, depois o próximo mês cobrado; valor diferente vai à conferência.
+    const offSeason =
+      row.type === 'income' && row.memberId && isMensalidadeName(movement.name)
+        ? planOffSeasonPayment(db, { memberId: row.memberId, paidDate: row.date, amount })
+        : null;
+    if (offSeason?.kind === 'review') {
+      ensureIdentifyType(db, userId, origin);
+      movement = db.movementTypes.find((item) => item.active && isUnidentifiedName(item.name))!;
+      row = {
+        ...row,
+        movementTypeId: movement.id,
+        nature: 'variable',
+        notes: [row.notes, `Conferir: ${offSeason.reason}`].filter(Boolean).join('\n'),
+      };
+    }
+
     if (row.type === 'income' && row.memberId && isMensalidadeName(movement.name)) {
       const month = row.date.slice(0, 7);
       const member = db.members.find((item) => item.id === row.memberId);
@@ -368,23 +386,27 @@ export function ingestTransactions(
           )
           .map((tx) => tx.date.slice(0, 7)),
       );
-      const pending = db.transactions
-        .filter(
-          (tx) =>
-            tx.paymentStatus === 'pending' &&
-            tx.type === 'income' &&
-            tx.memberId === row.memberId &&
-            !paidMonths.has(tx.date.slice(0, 7)) &&
-            isMensalidadeMovement(db, tx.movementTypeId) &&
-            (amountsNear(tx.amount, amount) ||
-              (member ? matchesMensalidadeAmount(member, amount, scheduleOf(db)) : false)),
-        )
-        .sort((a, b) => {
-          const aSame = a.date.startsWith(month) ? 0 : 1;
-          const bSame = b.date.startsWith(month) ? 0 : 1;
-          if (aSame !== bSame) return aSame - bSame;
-          return a.date.localeCompare(b.date);
-        })[0];
+      const offSeasonId =
+        offSeason?.kind === 'settle' && materializeOffSeasonCharge(db, row.memberId, offSeason, userId);
+      const pending = offSeasonId
+        ? db.transactions.find((tx) => tx.id === offSeasonId)
+        : db.transactions
+            .filter(
+              (tx) =>
+                tx.paymentStatus === 'pending' &&
+                tx.type === 'income' &&
+                tx.memberId === row.memberId &&
+                !paidMonths.has(tx.date.slice(0, 7)) &&
+                isMensalidadeMovement(db, tx.movementTypeId) &&
+                (amountsNear(tx.amount, amount) ||
+                  (member ? matchesMensalidadeAmount(member, amount, scheduleOf(db)) : false)),
+            )
+            .sort((a, b) => {
+              const aSame = a.date.startsWith(month) ? 0 : 1;
+              const bSame = b.date.startsWith(month) ? 0 : 1;
+              if (aSame !== bSame) return aSame - bSame;
+              return a.date.localeCompare(b.date);
+            })[0];
       if (pending) {
         pending.paymentStatus = 'paid';
         pending.paidAt = row.date;

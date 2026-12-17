@@ -428,6 +428,19 @@ model FeeSchedulePeriod {
   @@map("fee_schedule_periods")
 }
 
+/// Calendário de cobrança: meses (YYYY-MM) ligados ou desligados pela tesouraria. Sem linha = março a novembro.
+model MensalidadeMonth {
+  yearMonth   String    @id @map("year_month")
+  enabled     Boolean
+  reason      String    @default("")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  createdById String?   @map("created_by") @db.Uuid
+  updatedAt   DateTime? @map("updated_at") @db.Timestamptz(6)
+  updatedById String?   @map("updated_by") @db.Uuid
+
+  @@map("mensalidade_months")
+}
+
 /// Divisão congelada de cada mensalidade paga: para onde foi cada real, com a regra usada no dia.
 /// Recalculada só quando o próprio lançamento muda (valor, datas, associado, taxa do clube).
 model MensalidadeAllocation {

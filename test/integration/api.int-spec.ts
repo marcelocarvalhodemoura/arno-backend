@@ -1382,4 +1382,38 @@ describe('API integration', () => {
     expect(removed.status).toBe(200);
     expect(removed.body.some((period: { id: string }) => period.id === saved.id)).toBe(false);
   });
+
+  it('turns a mensalidade month on and off, keeps it after a restart and only lets the admin change it', async () => {
+    const tesoureiro = await tesoureiroAuth();
+    const admin = { Authorization: `Bearer ${await login(TEST_ADMIN_USER, TEST_PASSWORD)}` };
+    const enabledMonths = async () => {
+      const listed = await request(server).get('/api/charge-months?year=2040').set(tesoureiro);
+      expect(listed.status).toBe(200);
+      return listed.body.months
+        .filter((item: { enabled: boolean }) => item.enabled)
+        .map((item: { month: number }) => item.month);
+    };
+    expect(await enabledMonths()).toEqual([3, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+    const body = { yearMonth: '2040-12', enabled: true, reason: 'Teste' };
+    expect((await request(server).put('/api/charge-months').set(tesoureiro).send(body)).status).toBe(403);
+
+    const preview = await request(server).get('/api/charge-months/preview?yearMonth=2040-12&enabled=true').set(admin);
+    expect(preview.status).toBe(200);
+    expect(await enabledMonths()).not.toContain(12);
+
+    const changed = await request(server).put('/api/charge-months').set(admin).send(body);
+    expect(changed.status).toBe(200);
+    expect(changed.body).toEqual(preview.body);
+    invalidateCache();
+    expect(await enabledMonths()).toContain(12);
+
+    expect((await request(server).put('/api/charge-months').set(admin).send(body)).status).toBe(400);
+    const off = await request(server)
+      .put('/api/charge-months')
+      .set(admin)
+      .send({ yearMonth: '2040-12', enabled: false });
+    expect(off.status).toBe(200);
+    expect(await enabledMonths()).not.toContain(12);
+  });
 });

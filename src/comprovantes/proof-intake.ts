@@ -4,6 +4,7 @@ import { roundMoney } from '../shared/types';
 import { learnPayerAccount } from '../ledger/transactions';
 import { confirmReconciliation } from '../mensalidades/reconciliation';
 import { listOpenMensalidades } from '../mensalidades/mensalidades';
+import { planOffSeasonPayment } from '../mensalidades/off-season';
 import { catalogFromDb } from '../statement/interpret-upload';
 import { isUnidentifiedName, matchMember } from '../statement/statement';
 import { brl, formatDate } from '../notifications/templates';
@@ -152,7 +153,19 @@ function settle(
   }
   const amount = roundMoney(credit.amount);
   // A mais antiga em aberto com o valor exato (mesma regra das sugestões de conciliação).
+  // Pago em mês sem cobrança: atrasado primeiro, depois o próximo mês cobrado.
+  const paidDate = credit.paidAt ?? credit.date;
   const choices = memberIds.flatMap((memberId) => {
+    const offSeason = planOffSeasonPayment(
+      db,
+      { memberId, paidDate, amount },
+      { allowEmbed: true, today: options.today },
+    );
+    if (offSeason) {
+      if (offSeason.kind === 'review') return [];
+      const { pendingId, year, month } = offSeason;
+      return [{ memberId, pending: { transactionId: pendingId, year, month } }];
+    }
     const pending = listOpenMensalidades(db, memberId, options.today).find(
       (item) => item.onTimeAmount === amount || item.lateAmount === amount,
     );

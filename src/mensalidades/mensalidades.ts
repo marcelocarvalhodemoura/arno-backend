@@ -1,4 +1,5 @@
 import { createdAudit, updatedAudit } from '../shared/audit';
+import { chargeMonthOverride, chargeMonthsOf, DEFAULT_CHARGE_MONTHS, isChargeMonth } from './charge-months';
 import {
   applyOfficialFee,
   defaultClubFeeIncluded,
@@ -37,8 +38,6 @@ import {
 } from '../arrears/arrears';
 import { stampPaidAt } from '../ledger/transactions';
 import { splitTransaction, type SplitPart } from '../ledger/split';
-
-export const MENSALIDADE_MONTHS = [3, 4, 5, 6, 7, 8, 9, 10, 11];
 
 export type MensalidadeSettleTiming = 'on_time' | 'late';
 
@@ -186,13 +185,14 @@ export function paidMensalidadesInAbsence(db: DatabaseShape, memberId: string) {
     .sort((a, b) => a.date.localeCompare(b.date));
 }
 
-export function firstOwedMonth(year: number, joinedAt: string): number | null {
+/** Primeiro mês devido no ano, entre os meses cobrados (padrão: março a novembro). */
+export function firstOwedMonth(year: number, joinedAt: string, months = DEFAULT_CHARGE_MONTHS): number | null {
   const joinYear = Number(joinedAt.slice(0, 4));
   const joinMonth = Number(joinedAt.slice(5, 7));
-  if (!joinYear || !joinMonth || joinYear > year) return null;
-  if (joinYear < year) return MENSALIDADE_MONTHS[0];
+  if (!months.length || !joinYear || !joinMonth || joinYear > year) return null;
+  if (joinYear < year) return months[0];
   if (joinMonth > 12) return null;
-  return Math.max(MENSALIDADE_MONTHS[0], joinMonth);
+  return Math.max(months[0], joinMonth);
 }
 
 export function cellStatus(
@@ -359,14 +359,13 @@ export function refreshPendingMensalidadeAmounts(db: DatabaseShape, today = toda
   return refreshPendingMensalidadeSchedule(db, today, userId);
 }
 
-/** Remove mensalidades pendentes fora do calendário (ex.: dezembro legado). */
+/** Remove mensalidades pendentes em meses não cobrados (ex.: dezembro legado). */
 export function cancelOutOfSeasonMensalidades(db: DatabaseShape): number {
   const before = db.transactions.length;
   db.transactions = db.transactions.filter((tx) => {
     if (tx.paymentStatus === 'paid') return true;
     if (!isMensalidadeTx(db, tx)) return true;
-    const month = Number(tx.date.slice(5, 7));
-    return MENSALIDADE_MONTHS.includes(month);
+    return isChargeMonth(db, tx.date.slice(0, 7));
   });
   return before - db.transactions.length;
 }
@@ -374,7 +373,14 @@ export function cancelOutOfSeasonMensalidades(db: DatabaseShape): number {
 /** O ano já tem cobranças de mensalidade (qualquer situação)? */
 export function isMensalidadeYearGenerated(db: DatabaseShape, year: number): boolean {
   const prefix = `${year}-`;
-  return db.transactions.some((tx) => tx.date.startsWith(prefix) && isMensalidadeTx(db, tx));
+  return db.transactions.some((tx) => tx.date.startsWith(prefix) && isMensalidadeTx(db, tx) && !isAdvance(db, tx));
+}
+
+/** Paga adiantada, num mês sem cobrança (ex.: março quitado em dezembro): não quer dizer que o ano foi gerado. */
+function isAdvance(db: DatabaseShape, tx: Transaction): boolean {
+  if (tx.paymentStatus !== 'paid' || !tx.paidAt) return false;
+  const paidMonth = tx.paidAt.slice(0, 7);
+  return paidMonth < tx.date.slice(0, 7) && !isChargeMonth(db, paidMonth);
 }
 
 /** Quantas cobranças seriam criadas ao gerar o ano, sem gravar nada. */
@@ -382,10 +388,41 @@ export function previewGenerateMensalidades(db: DatabaseShape, year: number, tod
   return syncMensalidades(structuredClone(db), year, 'system', today);
 }
 
-export function syncMensalidades(db: DatabaseShape, year: number, userId: string, today = todayISO()): number {
-  const dueDay = dueDayOf(db);
-  ensureOfficialMensalidadeFees(db, userId);
+/** Cria a cobrança em aberto de um associado num mês, com a parcela de acordo embutida, se houver. */
+export function createPendingMensalidade(
+  db: DatabaseShape,
+  member: Member,
+  year: number,
+  month: number,
+  userId: string,
+  today = todayISO(),
+): Transaction {
   const movement = ensureMensalidadeType(db, userId);
+  const dueDate = dueDateForMonth(year, month, dueDayOf(db));
+  const clubFeeIncluded = defaultClubFeeIncluded(member);
+  const createdTx: Transaction = {
+    id: id(),
+    date: dueDate,
+    type: 'income',
+    nature: 'fixed',
+    movementTypeId: movement.id,
+    description: `Mensalidade ${MONTH_NAMES[month]} ${year} — ${member.name}`,
+    amount: roundMoney(expectedMensalidadeAmount(member, dueDate, today, clubFeeIncluded, scheduleOf(db))),
+    branch: member.branch,
+    method: 'pix',
+    paymentStatus: 'pending',
+    memberId: member.id,
+    clubFeeIncluded,
+    ...createdAudit(userId),
+  };
+  db.transactions.push(createdTx);
+  syncPendingMensalidadeEmbedLink(db, createdTx, member, dueDate, userId, today);
+  return createdTx;
+}
+
+export function syncMensalidades(db: DatabaseShape, year: number, userId: string, today = todayISO()): number {
+  ensureOfficialMensalidadeFees(db, userId);
+  ensureMensalidadeType(db, userId);
   cancelOutOfSeasonMensalidades(db);
   // Meses que já têm mensalidade (qualquer situação), por associado: evita varrer o caixa a cada célula.
   const prefix = `${year}-`;
@@ -395,6 +432,7 @@ export function syncMensalidades(db: DatabaseShape, year: number, userId: string
       .map((tx) => `${tx.memberId}|${tx.date.slice(0, 7)}`),
   );
   const isAbsent = absentMonthsIndex(db);
+  const months = chargeMonthsOf(db, year);
   let created = 0;
   for (const member of db.members) {
     applyOfficialFee(member, scheduleOf(db));
@@ -407,33 +445,14 @@ export function syncMensalidades(db: DatabaseShape, year: number, userId: string
       continue;
     }
     if (!(member.monthlyFee > 0)) continue;
-    const first = firstOwedMonth(year, member.joinedAt);
+    const first = firstOwedMonth(year, member.joinedAt, months);
     if (!first) continue;
-    for (const month of MENSALIDADE_MONTHS) {
+    for (const month of months) {
       if (month < first) continue;
       if (existing.has(`${member.id}|${yearMonth(year, month)}`)) continue;
       if (isAbsent(member.id, yearMonth(year, month))) continue;
-      const dueDate = dueDateForMonth(year, month, dueDay);
-      const clubFeeIncluded = defaultClubFeeIncluded(member);
-      const baseAmount = roundMoney(expectedMensalidadeAmount(member, dueDate, today, clubFeeIncluded, scheduleOf(db)));
-      const createdTx: Transaction = {
-        id: id(),
-        date: dueDate,
-        type: 'income',
-        nature: 'fixed',
-        movementTypeId: movement.id,
-        description: `Mensalidade ${MONTH_NAMES[month]} ${year} — ${member.name}`,
-        amount: baseAmount,
-        branch: member.branch,
-        method: 'pix',
-        paymentStatus: 'pending',
-        memberId: member.id,
-        clubFeeIncluded,
-        ...createdAudit(userId),
-      };
-      db.transactions.push(createdTx);
+      createPendingMensalidade(db, member, year, month, userId, today);
       existing.add(`${member.id}|${yearMonth(year, month)}`);
-      syncPendingMensalidadeEmbedLink(db, createdTx, member, dueDate, userId, today);
       created += 1;
     }
   }
@@ -642,18 +661,31 @@ function indexMensalidadesOfYear(db: DatabaseShape, year: number) {
   };
 }
 
+/** Colunas da grade: meses cobrados e os desabilitados que já tinham mensalidade paga (o pago não some). */
+function reportMonthsOf(db: DatabaseShape, year: number): number[] {
+  const months = new Set(chargeMonthsOf(db, year));
+  for (const tx of db.transactions) {
+    if (tx.paymentStatus !== 'paid' || !tx.date.startsWith(`${year}-`)) continue;
+    const month = Number(tx.date.slice(5, 7));
+    if (months.has(month) || !chargeMonthOverride(db, tx.date.slice(0, 7))) continue;
+    if (isMensalidadeTx(db, tx)) months.add(month);
+  }
+  return [...months].sort((a, b) => a - b);
+}
+
 export function buildMensalidadeReport(db: DatabaseShape, year: number, today = todayISO()): MensalidadeReport {
   const dueDay = dueDayOf(db);
   const schedule = scheduleOf(db);
   const index = indexMensalidadesOfYear(db, year);
   const isAbsent = absentMonthsIndex(db);
+  const months = reportMonthsOf(db, year);
   const rows: MensalidadeRow[] = db.members
     .filter((member) => onTimeMonthlyFee(member, undefined, schedule) > 0)
     .map((member) => {
       const onTime = onTimeMonthlyFee(member, undefined, schedule);
       const late = lateMonthlyFee(member, undefined, schedule);
-      const first = firstOwedMonth(year, member.joinedAt);
-      const cells: MensalidadeCell[] = MENSALIDADE_MONTHS.map((month) => {
+      const first = firstOwedMonth(year, member.joinedAt, months);
+      const cells: MensalidadeCell[] = months.map((month) => {
         if (!first || month < first) {
           return {
             month,
@@ -667,7 +699,11 @@ export function buildMensalidadeReport(db: DatabaseShape, year: number, today = 
         }
         const dueDate = dueDateForMonth(year, month, dueDay);
         const tx = index.mensalidade(member.id, month);
-        if (!tx && (member.status !== 'active' || isAbsent(member.id, yearMonth(year, month)))) {
+        const notCharged =
+          member.status !== 'active' ||
+          isAbsent(member.id, yearMonth(year, month)) ||
+          !isChargeMonth(db, yearMonth(year, month));
+        if (!tx && notCharged) {
           return {
             month,
             dueDate: null,
@@ -750,7 +786,7 @@ export function buildMensalidadeReport(db: DatabaseShape, year: number, today = 
   return {
     year,
     dueDay,
-    months: [...MENSALIDADE_MONTHS],
+    months,
     rows,
     summary: {
       ...summary,
@@ -762,7 +798,7 @@ export function buildMensalidadeReport(db: DatabaseShape, year: number, today = 
 
 export type AllocateMensalidadeMonth = { year: number; month: number };
 
-function parseAllocateMonths(yearMonths: string[]): AllocateMensalidadeMonth[] {
+function parseAllocateMonths(db: DatabaseShape, yearMonths: string[]): AllocateMensalidadeMonth[] {
   const parsed: AllocateMensalidadeMonth[] = [];
   const seen = new Set<string>();
   for (const raw of yearMonths) {
@@ -770,10 +806,8 @@ function parseAllocateMonths(yearMonths: string[]): AllocateMensalidadeMonth[] {
     if (!match) throw new Error(`Competência inválida: ${raw}`);
     const year = Number(match[1]);
     const month = Number(match[2]);
-    if (!MENSALIDADE_MONTHS.includes(month)) {
-      throw new Error(`Mensalidade só cobre março a novembro (${raw})`);
-    }
-    const key = `${year}-${String(month).padStart(2, '0')}`;
+    const key = yearMonth(year, month);
+    if (!isChargeMonth(db, key)) throw new Error(`Não há cobrança de mensalidade em ${MONTH_NAMES[month]} ${year}`);
     if (seen.has(key)) throw new Error(`Competência repetida: ${key}`);
     seen.add(key);
     parsed.push({ year, month });
@@ -793,7 +827,7 @@ export function previewAllocateMensalidades(
 ) {
   const member = db.members.find((item) => item.id === input.memberId);
   if (!member || !paysMensalidade(member)) throw new Error('Associado inválido para mensalidade');
-  const months = parseAllocateMonths(input.yearMonths);
+  const months = parseAllocateMonths(db, input.yearMonths);
   if (months.length < 2) throw new Error('Selecione ao menos dois meses para o rateio');
   const dueDay = dueDayOf(db);
   const items = months.map(({ year, month }) => {
@@ -985,8 +1019,12 @@ export function splitTransactionWithMensalidades(
     if (!match) throw new Error(`${label}: informe o mês (competência) que a mensalidade quita`);
     const year = Number(match[1]);
     const month = Number(match[2]);
-    if (!MENSALIDADE_MONTHS.includes(month)) {
-      throw new Error(`${label}: mensalidade só cobre março a novembro`);
+    // Ao alterar o rateio, o mês da própria parte também vale (mesmo desabilitado depois).
+    const ownMonth = groupPeers.some(
+      (tx) => tx.memberId === member.id && tx.date.startsWith(yearMonth(year, month)) && isMensalidadeTx(db, tx),
+    );
+    if (!ownMonth && !isChargeMonth(db, yearMonth(year, month))) {
+      throw new Error(`${label}: não há cobrança de mensalidade em ${MONTH_NAMES[month]} ${year}`);
     }
     const key = `${member.id}:${yearMonth(year, month)}`;
     if (seen.has(key)) {
@@ -1004,10 +1042,7 @@ export function splitTransactionWithMensalidades(
     if (existing.some((tx) => tx.paymentStatus === 'paid')) {
       throw new Error(`${label}: mensalidade de ${MONTH_NAMES[month]} ${year} de ${member.name} já está paga`);
     }
-    // Só quita cobrança que já existe; ao alterar o rateio, o mês da própria parte também vale.
-    const ownMonth = groupPeers.some(
-      (tx) => tx.memberId === member.id && tx.date.startsWith(yearMonth(year, month)) && isMensalidadeTx(db, tx),
-    );
+    // Só quita cobrança que já existe.
     if (!existing.length && !ownMonth) {
       throw new Error(`${label}: não há mensalidade em aberto de ${MONTH_NAMES[month]} ${year} para ${member.name}`);
     }
@@ -1090,7 +1125,7 @@ export function listOpenMensalidades(db: DatabaseShape, memberId: string, today 
         tx.memberId === memberId &&
         tx.paymentStatus !== 'paid' &&
         isMensalidadeTx(db, tx) &&
-        MENSALIDADE_MONTHS.includes(Number(tx.date.slice(5, 7))),
+        isChargeMonth(db, tx.date.slice(0, 7)),
     )
     .sort((a, b) => a.date.localeCompare(b.date))
     .map((tx) => {

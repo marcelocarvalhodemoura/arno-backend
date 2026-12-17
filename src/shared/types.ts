@@ -609,7 +609,19 @@ export interface FeeSchedulePeriod {
   updatedBy?: string;
 }
 
+/** Mês em que a tesouraria ligou ou desligou a mensalidade (AAAA-MM). Sem registro = padrão, março a novembro. */
+export interface ChargeMonth {
+  yearMonth: string;
+  enabled: boolean;
+  reason: string;
+  createdAt: string;
+  createdBy?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
 export interface DatabaseShape {
+  chargeMonths?: ChargeMonth[];
   trash?: TrashedTransaction[];
   monthClosings?: MonthClosing[];
   /** Vazio/ausente = tabela padrão (DEFAULT_FEE_SCHEDULE). */
