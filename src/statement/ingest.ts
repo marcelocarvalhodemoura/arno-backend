@@ -186,6 +186,16 @@ function scoreReusable(tx: Transaction, row: IngestRow): number {
   return score;
 }
 
+/**
+ * Mensalidade em aberto que nunca recebeu dinheiro: é uma cobrança a quitar, não um Pix já importado.
+ * No dia do vencimento ela tem a mesma data, valor e nome do Pix que a paga.
+ */
+function isUnpaidMensalidade(db: DatabaseShape, tx: Transaction): boolean {
+  return (
+    tx.paymentStatus === 'pending' && !tx.externalId && !tx.sourceDate && isMensalidadeMovement(db, tx.movementTypeId)
+  );
+}
+
 /** O lançamento é o mesmo dinheiro que esta linha do extrato? (por qualquer uma das suas matchViews) */
 export function matchesBankRow(
   db: DatabaseShape,
@@ -194,6 +204,7 @@ export function matchesBankRow(
 ): boolean {
   const amount = roundMoney(row.amount);
   if (tx.type !== row.type) return false;
+  if (isUnpaidMensalidade(db, tx)) return false;
   if (tx.externalId && row.externalId && tx.externalId !== row.externalId) return false;
   if (row.memberId && tx.memberId && row.memberId !== tx.memberId && !tx.splitGroupId) return false;
   return matchViews(tx, db).some((view) => {
@@ -280,6 +291,7 @@ export function ingestTransactions(
 
   for (const tx of db.transactions) {
     if (tx.externalId) seenExt.add(`ext:${tx.externalId}`);
+    if (isUnpaidMensalidade(db, tx)) continue;
     const softKeys = new Set<string>();
     for (const view of matchViews(tx, db)) {
       const key = contentFingerprint({ ...view, type: tx.type, memberId: tx.memberId });
